@@ -15,12 +15,7 @@ import {
 } from '@vexa/join';
 import type { BotStatus } from './contracts.js';
 import type { Invocation } from './config.js';
-import {
-  discloseInMeeting,
-  startDisclosureMonitor as startMeetingDisclosureMonitor,
-  type DisclosurePlatform,
-  type VoltaDisclosureConfig,
-} from './disclosure.js';
+import { discloseInMeeting, type VoltaDisclosureConfig } from './disclosure.js';
 import type { DisclosureOutcome, JoinDriver, JoinOutcome, JoinResult } from './ports.js';
 
 /**
@@ -67,8 +62,6 @@ export function createBrowserJoinDriver(
   inv: Invocation,
   disclosure?: VoltaDisclosureConfig,
 ): JoinDriver {
-  let disclosedParticipantKeys: ReadonlySet<string> | undefined;
-  let disclosurePlatform: DisclosurePlatform | undefined;
   const platform = joinPlatform(inv.platform);
   return {
     async join(report): Promise<JoinResult> {
@@ -105,7 +98,6 @@ export function createBrowserJoinDriver(
             if (platform !== 'google_meet' && platform !== 'zoom' && platform !== 'teams') {
               throw new Error(`disclosure_failed: Volta disclosure does not support ${platform}`);
             }
-            disclosurePlatform = platform;
             const outcome = await discloseInMeeting(
               page,
               inv.connectionId ?? '',
@@ -113,23 +105,7 @@ export function createBrowserJoinDriver(
               platform,
               signal,
             );
-            if (outcome.status === 'disclosed') {
-              disclosedParticipantKeys = outcome.participantKeys;
-            }
             return outcome.status;
-          },
-          startDisclosureMonitor() {
-            if (
-              disclosedParticipantKeys === undefined
-              || disclosurePlatform === undefined
-            ) return () => {};
-            return startMeetingDisclosureMonitor(
-              page,
-              inv.connectionId ?? '',
-              disclosure,
-              disclosurePlatform,
-              disclosedParticipantKeys,
-            );
           },
         }),
     onRemoval(cb) {
