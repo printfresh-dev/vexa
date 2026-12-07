@@ -50,8 +50,26 @@ const ZOOM_CHAT_INPUT_SELECTORS = [
   '[contenteditable="true"][aria-label*="message" i]',
 ] as const;
 
+// Teams web (v2) as a meeting guest: the footer `button#chat-button` opens the meeting chat, whose
+// CKEditor composer is labelled "Type a message". Both are the selectors attendee's production Teams
+// bot uses (noah-duncan/attendee, teams_chromedriver_payload.js / teams_bot_adapter.py).
+const TEAMS_CHAT_BUTTON_SELECTORS = [
+  'button#chat-button',
+  'button[aria-label="Chat"]',
+] as const;
+
+const TEAMS_CHAT_INPUT_SELECTORS = [
+  '[contenteditable="true"][aria-label="Type a message"]',
+  '[aria-label="Type a message"]',
+  '[placeholder="Type a message"]',
+] as const;
+
 // Every composer, so that text still sitting in one is never mistaken for a posted message.
-const COMPOSER_SELECTOR = [...GOOGLE_CHAT_INPUT_SELECTORS, ...ZOOM_CHAT_INPUT_SELECTORS].join(',');
+const COMPOSER_SELECTOR = [
+  ...GOOGLE_CHAT_INPUT_SELECTORS,
+  ...ZOOM_CHAT_INPUT_SELECTORS,
+  ...TEAMS_CHAT_INPUT_SELECTORS,
+].join(',');
 
 const ZOOM_PARTICIPANT_SELECTORS = [
   '.participants-item__display-name',
@@ -60,7 +78,54 @@ const ZOOM_PARTICIPANT_SELECTORS = [
   '[class*="participant"] [class*="display-name"]',
 ] as const;
 
-export type DisclosurePlatform = 'google_meet' | 'zoom';
+export type DisclosurePlatform = 'google_meet' | 'zoom' | 'teams';
+
+// Teams draws no stable participant tiles, so presence comes from Teams' own call object, the source
+// attendee's ParticipantsPoller reads: `participants` lists remote participants only (the bot is
+// `localSignalingParticipant`), and state 7 is someone still waiting in the lobby. If a Teams build
+// stops exposing the call, nobody is ever seen and the bot leaves `no_participant` without posting
+// or capturing.
+const TEAMS_LOBBY_PARTICIPANT_STATE = 7;
+let teamsCallMissingLogged = false;
+
+async function teamsRemoteParticipantKeys(page: Page, normalizedBotName: string): Promise<Set<string>> {
+  const result = await page.evaluate(({ botName, lobbyState }) => {
+    interface TeamsParticipant { id?: unknown; displayName?: unknown; state?: unknown }
+    interface TeamsCall { participants?: Iterable<TeamsParticipant> }
+    const teams = globalThis as unknown as {
+      callingDebug?: { observableCall?: TeamsCall };
+      msteamscalling?: { deref(): { callingService?: { getActiveCall?(): TeamsCall | undefined } } | undefined };
+    };
+    const call = teams.callingDebug?.observableCall
+      ?? teams.msteamscalling?.deref()?.callingService?.getActiveCall?.();
+    if (!call) return { callFound: false, keys: [] as string[] };
+    const keys = Array.from(call.participants ?? []).flatMap((participant) => {
+      const name = typeof participant.displayName === 'string' ? participant.displayName.trim().toLocaleLowerCase() : '';
+      if (
+        typeof participant.id !== 'string'
+        || name.length === 0
+        || participant.state === lobbyState
+        || (botName.length > 0 && name.includes(botName))
+      ) {
+        return [];
+      }
+      return [participant.id];
+    });
+    return { callFound: true, keys };
+  }, { botName: normalizedBotName, lobbyState: TEAMS_LOBBY_PARTICIPANT_STATE })
+    .catch(() => ({ callFound: false, keys: [] as string[] }));
+  if (!result.callFound && !teamsCallMissingLogged) {
+    teamsCallMissingLogged = true;
+    console.error('[bot] disclosure: Teams call object not found; participants cannot be detected');
+  }
+  return new Set(result.keys);
+}
+
+function platformName(platform: DisclosurePlatform): string {
+  if (platform === 'zoom') return 'Zoom';
+  if (platform === 'teams') return 'Teams';
+  return 'Google Meet';
+}
 
 const STEP_TIMEOUT_MS = 10_000;
 const PARTICIPANT_POLL_MS = 250;
@@ -178,6 +243,7 @@ async function remoteParticipantKeys(
   platform: DisclosurePlatform,
 ): Promise<Set<string>> {
   const normalizedBotName = botName.trim().toLocaleLowerCase();
+  if (platform === 'teams') return teamsRemoteParticipantKeys(page, normalizedBotName);
   const selector = platform === 'zoom'
     ? ZOOM_PARTICIPANT_SELECTORS.join(',')
     : '[data-participant-id]';
@@ -242,37 +308,43 @@ async function postDisclosure(
   if (platform === 'zoom') await dismissZoomPopups(page);
   const buttonSelectors = platform === 'zoom'
     ? ZOOM_CHAT_BUTTON_SELECTORS
-    : GOOGLE_CHAT_BUTTON_SELECTORS;
+    : platform === 'teams' ? TEAMS_CHAT_BUTTON_SELECTORS : GOOGLE_CHAT_BUTTON_SELECTORS;
   const inputSelectors = platform === 'zoom'
     ? ZOOM_CHAT_INPUT_SELECTORS
-    : GOOGLE_CHAT_INPUT_SELECTORS;
-  const platformName = platform === 'zoom' ? 'Zoom' : 'Google Meet';
+    : platform === 'teams' ? TEAMS_CHAT_INPUT_SELECTORS : GOOGLE_CHAT_INPUT_SELECTORS;
+  const name = platformName(platform);
   let input = await firstVisibleNow(page, inputSelectors);
   if (input === null) {
     if (platform === 'google_meet') await dismissGoogleMeetPopups(page);
     const button = await firstVisible(page, buttonSelectors, signal);
-    if (!button) throw new Error(`disclosure_failed: ${platformName} chat button was not found`);
+    if (!button) throw new Error(`disclosure_failed: ${name} chat button was not found`);
     try {
       await button.click({ timeout: STEP_TIMEOUT_MS });
     } catch (error) {
-      throw new Error(`disclosure_failed: ${platformName} chat button click failed: ${errorMessage(error)}`);
+      throw new Error(`disclosure_failed: ${name} chat button click failed: ${errorMessage(error)}`);
     }
     input = await firstVisible(page, inputSelectors, signal);
   }
-  if (!input) throw new Error(`disclosure_failed: ${platformName} chat input was not found`);
+  if (!input) throw new Error(`disclosure_failed: ${name} chat input was not found`);
   try {
-    await input.fill(config.text, { timeout: STEP_TIMEOUT_MS });
+    if (platform === 'teams') {
+      // CKEditor keeps its own model; real key events reach it where fill()'s synthetic insert may not.
+      await input.click({ timeout: STEP_TIMEOUT_MS });
+      await page.keyboard.type(config.text);
+    } else {
+      await input.fill(config.text, { timeout: STEP_TIMEOUT_MS });
+    }
   } catch (error) {
-    throw new Error(`disclosure_failed: ${platformName} chat input fill failed: ${errorMessage(error)}`);
+    throw new Error(`disclosure_failed: ${name} chat input fill failed: ${errorMessage(error)}`);
   }
   const renderedAt = new Date().toISOString();
   try {
     await input.press('Enter', { timeout: STEP_TIMEOUT_MS });
   } catch (error) {
-    throw new Error(`disclosure_failed: ${platformName} chat message submission failed: ${errorMessage(error)}`);
+    throw new Error(`disclosure_failed: ${name} chat message submission failed: ${errorMessage(error)}`);
   }
   if (!await verifyRenderedText(page, config.text)) {
-    throw new Error(`disclosure_failed: sent text could not be verified in ${platformName} chat`);
+    throw new Error(`disclosure_failed: sent text could not be verified in ${name} chat`);
   }
   throwIfAborted(signal);
   await reportDisclosureVerified(connectionId, config, renderedAt, signal);

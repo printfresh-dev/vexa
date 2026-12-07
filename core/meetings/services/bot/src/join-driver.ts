@@ -102,8 +102,8 @@ export function createBrowserJoinDriver(
       ? {}
       : {
           async disclose(signal?: AbortSignal): Promise<DisclosureOutcome> {
-            if (platform !== 'google_meet' && platform !== 'zoom') {
-              throw new Error('disclosure_failed: Volta disclosure supports Google Meet and Zoom');
+            if (platform !== 'google_meet' && platform !== 'zoom' && platform !== 'teams') {
+              throw new Error(`disclosure_failed: Volta disclosure does not support ${platform}`);
             }
             disclosurePlatform = platform;
             const outcome = await discloseInMeeting(
