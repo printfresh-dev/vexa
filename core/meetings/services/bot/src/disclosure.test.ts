@@ -2,7 +2,6 @@ import type { Page } from '@vexa/remote-browser';
 import {
   discloseInGoogleMeet,
   discloseInMeeting,
-  startGoogleMeetDisclosureMonitor,
   type VoltaDisclosureConfig,
 } from './disclosure.js';
 
@@ -308,28 +307,33 @@ try {
 Date.now = originalDateNow;
 check('rejects a disclosure retained only in the composer', unsentDisclosureRejected);
 
-const bob = participant('bob', 'Bob Example');
-const monitorActions: string[] = [];
-let inspectParticipants: (() => Promise<void>) | undefined;
-let monitorCancelled = false;
-const stopMonitor = startGoogleMeetDisclosureMonitor(
-  fakePage({ participantSets: [[bot, alice, bob]], actions: monitorActions }),
-  'connection-1',
-  config,
-  new Set(['alice']),
-  (inspect) => {
-    inspectParticipants = inspect;
-    return () => { monitorCancelled = true; };
-  },
+// Live 2026-12: callbacks to the runtime timed out (8 of 116 over 10 s). A notice already in chat
+// is reported again, never posted again, on every platform; Zoom no longer leaves over it.
+const reportingFetch = globalThis.fetch;
+let callbackFailures = 1;
+let callbacks = 0;
+globalThis.fetch = async (input, init) => {
+  callbacks += 1;
+  if (callbackFailures > 0) {
+    callbackFailures -= 1;
+    throw new Error('The operation was aborted due to timeout');
+  }
+  return reportingFetch(input, init);
+};
+const slowCallbackActions: string[] = [];
+const slowCallbackOutcome = await discloseInMeeting(
+  fakePage({ participantSets: [[participant('zoom-bot', 'Volta Notetaker (Me)'), alice]], actions: slowCallbackActions }),
+  'connection-zoom-slow-callback',
+  { ...config, participantDeadlineAt: new Date(Date.now() + 30_000).toISOString() },
+  'zoom',
 );
-await inspectParticipants!();
-await inspectParticipants!();
-stopMonitor();
+globalThis.fetch = reportingFetch;
 check(
-  'reannounces exactly once when a later participant joins',
-  monitorActions.filter((action) => action === `fill:${text}`).length === 1,
+  'retries a failed report without posting the notice again',
+  slowCallbackOutcome.status === 'disclosed'
+    && slowCallbackActions.filter((action) => action === `fill:${text}`).length === 1
+    && callbacks === 2,
 );
-check('stops the participant monitor', monitorCancelled);
 
 fakeNow = 1_000;
 Date.now = () => fakeNow;

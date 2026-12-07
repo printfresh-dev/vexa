@@ -129,7 +129,6 @@ function platformName(platform: DisclosurePlatform): string {
 
 const STEP_TIMEOUT_MS = 10_000;
 const PARTICIPANT_POLL_MS = 250;
-const PARTICIPANT_MONITOR_MS = 1_000;
 const DISCLOSURE_RETRY_MS = 10_000;
 
 export interface VoltaDisclosureConfig {
@@ -298,13 +297,13 @@ async function waitForRemoteParticipant(
   return null;
 }
 
+/** Posts the notice and verifies it rendered; returns when it was sent. Does not report it. */
 async function postDisclosure(
   page: Page,
-  connectionId: string,
   config: VoltaDisclosureConfig,
   platform: DisclosurePlatform,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<string> {
   if (platform === 'zoom') await dismissZoomPopups(page);
   const buttonSelectors = platform === 'zoom'
     ? ZOOM_CHAT_BUTTON_SELECTORS
@@ -346,8 +345,7 @@ async function postDisclosure(
   if (!await verifyRenderedText(page, config.text)) {
     throw new Error(`disclosure_failed: sent text could not be verified in ${name} chat`);
   }
-  throwIfAborted(signal);
-  await reportDisclosureVerified(connectionId, config, renderedAt, signal);
+  return renderedAt;
 }
 
 async function reportDisclosureVerified(
@@ -383,9 +381,15 @@ async function reportDisclosureVerified(
   }
 }
 
-/** In-join attempts at the Meet notice; bounds repeat posts if verification itself is broken. */
-const MEET_DISCLOSURE_MAX_ATTEMPTS = 6;
+/** Posts of the Meet notice per join; bounds repeat posts if verification itself is broken. */
+const MEET_DISCLOSURE_MAX_POSTS = 6;
 
+/**
+ * Posts the notice once per join, after the first remote participant appears, and reports it.
+ * Later joiners are not re-notified: the notice stays in the meeting chat. A failed report is
+ * retried without posting again; a failed post is retried only on Meet (Zoom and Teams get one
+ * post, so broken verification there cannot fill someone else's chat).
+ */
 export async function discloseInMeeting(
   page: Page,
   connectionId: string,
@@ -395,32 +399,30 @@ export async function discloseInMeeting(
 ): Promise<DisclosureOutcome> {
   const participantKeys = await waitForRemoteParticipant(page, config, platform, signal);
   if (participantKeys === null) return { status: 'no_participant' };
-  if (platform !== 'google_meet') {
-    try {
-      await postDisclosure(page, connectionId, config, platform, signal);
-    } catch (error) {
-      console.error(`[bot] disclosure: ${errorMessage(error)}`);
-      throw error;
-    }
-    return { status: 'disclosed', participantKeys };
-  }
+  const maxPosts = platform === 'google_meet' ? MEET_DISCLOSURE_MAX_POSTS : 1;
   const deadline = Date.parse(config.participantDeadlineAt);
+  let posts = 0;
+  let renderedAt: string | undefined;
   let attempt = 1;
   while (true) {
     try {
-      // A retry must not post the notice again if an earlier attempt already rendered it
-      // (e.g. only verification or the callback failed): confirm the visible notice instead.
-      if (attempt > 1 && await verifyRenderedText(page, config.text)) {
-        await reportDisclosureVerified(connectionId, config, new Date().toISOString(), signal);
-      } else {
-        await postDisclosure(page, connectionId, config, platform, signal);
+      if (renderedAt === undefined) {
+        // A failed post may still have rendered: confirm the visible notice before posting again.
+        if (posts > 0 && await verifyRenderedText(page, config.text)) {
+          renderedAt = new Date().toISOString();
+        } else {
+          posts += 1;
+          renderedAt = await postDisclosure(page, config, platform, signal);
+        }
       }
+      throwIfAborted(signal);
+      await reportDisclosureVerified(connectionId, config, renderedAt, signal);
       return { status: 'disclosed', participantKeys };
     } catch (error) {
       throwIfAborted(signal);
       console.error(`[bot] disclosure: ${errorMessage(error)}`);
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0 || attempt >= MEET_DISCLOSURE_MAX_ATTEMPTS) throw error;
+      if (remainingMs <= 0 || (renderedAt === undefined && posts >= maxPosts)) throw error;
       await page.waitForTimeout(Math.min(DISCLOSURE_RETRY_MS, remainingMs));
       if (Date.now() > deadline) throw error;
       throwIfAborted(signal);
@@ -437,69 +439,4 @@ export function discloseInGoogleMeet(
   signal?: AbortSignal,
 ): Promise<DisclosureOutcome> {
   return discloseInMeeting(page, connectionId, config, 'google_meet', signal);
-}
-
-export type DisclosureMonitorScheduler = (inspect: () => Promise<void>) => () => void;
-
-const intervalDisclosureMonitor: DisclosureMonitorScheduler = (inspect) => {
-  const timer = setInterval(() => { void inspect(); }, PARTICIPANT_MONITOR_MS);
-  timer.unref();
-  return () => clearInterval(timer);
-};
-
-export function startDisclosureMonitor(
-  page: Page,
-  connectionId: string,
-  config: VoltaDisclosureConfig,
-  platform: DisclosurePlatform,
-  initiallyDisclosedParticipants: ReadonlySet<string>,
-  schedule: DisclosureMonitorScheduler = intervalDisclosureMonitor,
-): () => void {
-  const disclosedParticipants = new Set(initiallyDisclosedParticipants);
-  let stopped = false;
-  let posting = false;
-  let retryAt = 0;
-  let attempt = 0;
-  const inspect = async (): Promise<void> => {
-    if (stopped || posting || page.isClosed() || Date.now() < retryAt) return;
-    const participants = await remoteParticipantKeys(page, config.botName, platform);
-    const hasUndisclosedParticipant = [...participants].some((key) => !disclosedParticipants.has(key));
-    if (!hasUndisclosedParticipant) return;
-    attempt += 1;
-    if (attempt > 1) console.log(`[bot] disclosure: retry attempt ${attempt}`);
-    posting = true;
-    try {
-      await postDisclosure(page, connectionId, config, platform);
-      for (const key of participants) disclosedParticipants.add(key);
-      retryAt = 0;
-      attempt = 0;
-    } catch (error) {
-      retryAt = Date.now() + DISCLOSURE_RETRY_MS;
-      console.error(`[bot] disclosure: ${errorMessage(error)}; retry scheduled`);
-    } finally {
-      posting = false;
-    }
-  };
-  const cancelScheduledInspection = schedule(inspect);
-  return () => {
-    stopped = true;
-    cancelScheduledInspection();
-  };
-}
-
-export function startGoogleMeetDisclosureMonitor(
-  page: Page,
-  connectionId: string,
-  config: VoltaDisclosureConfig,
-  initiallyDisclosedParticipants: ReadonlySet<string>,
-  schedule: DisclosureMonitorScheduler = intervalDisclosureMonitor,
-): () => void {
-  return startDisclosureMonitor(
-    page,
-    connectionId,
-    config,
-    'google_meet',
-    initiallyDisclosedParticipants,
-    schedule,
-  );
 }
