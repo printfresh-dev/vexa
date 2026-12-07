@@ -49,6 +49,47 @@ function zoomMeeting(enterSends: boolean): string {
     }</script>`;
 }
 
+// Teams web as a guest: `button#chat-button` and the CKEditor composer labelled "Type a message"
+// (the selectors attendee's production Teams bot uses), and Teams' own call object, whose
+// `participants` are the remote participants and state 7 is someone still in the lobby. The bot
+// itself is not in `participants`. `call` false models a Teams build that exposes no call object.
+function teamsMeeting(options: { enterSends: boolean; call: boolean }): string {
+  return `
+    <div id="app">
+      <div id="panel" style="display:none">
+        <div data-tid="message-pane-list-runway" id="list"></div>
+        <div data-tid="ckeditor" role="textbox" contenteditable="true" aria-label="Type a message"><p><br></p></div>
+      </div>
+      <button id="chat-button" aria-label="Chat">Chat</button>
+    </div>
+    <script>{
+      // setContent keeps window globals from the previous fixture, so the absent case clears it.
+      if (${options.call}) {
+        window.callingDebug = { observableCall: { participants: [
+          { id: '8:orgid:alice', displayName: 'Alice Example', state: 3 },
+          { id: '8:teamsvisitor:bob', displayName: 'Bob Waiting', state: 7 },
+        ] } };
+      } else {
+        delete window.callingDebug;
+      }
+      const panel = document.getElementById('panel');
+      const editor = document.querySelector('[data-tid="ckeditor"]');
+      document.getElementById('chat-button').addEventListener('click', () => { panel.style.display = 'block'; });
+      editor.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.shiftKey) return;
+        event.preventDefault();
+        const text = editor.textContent.trim();
+        if (!${options.enterSends} || text === '') return;
+        const message = document.createElement('div');
+        message.setAttribute('data-tid', 'chat-pane-message');
+        message.innerHTML = '<div data-tid="message-author-name">Volta Notetaker</div><div id="content"><p></p></div>';
+        message.querySelector('p').textContent = text;
+        document.getElementById('list').append(message);
+        editor.innerHTML = '<p><br></p>';
+      });
+    }</script>`;
+}
+
 // tsx (esbuild) wraps named functions in `__name(...)`, a helper the page does not have, so the
 // functions disclosure.ts evaluates in the page would throw there. The compiled bot has no such call.
 async function load(page: Page, html: string): Promise<void> {
@@ -107,7 +148,42 @@ async function main(): Promise<void> {
       'text left in the composer is not a disclosure',
     );
     assert.equal(callbacks.length, 1, 'an unsent notice is not reported');
-    console.log('Zoom disclosure DOM regression passed: the notice is posted through the TipTap composer and verified.');
+
+    await load(page, teamsMeeting({ enterSends: true, call: true }));
+    const teamsOutcome = await discloseInMeeting(page, 'connection-teams-dom', config, 'teams');
+    assert.equal(teamsOutcome.status, 'disclosed', 'the notice is typed into Teams\' composer and posted');
+    assert.deepEqual(
+      teamsOutcome.status === 'disclosed' ? [...teamsOutcome.participantKeys] : [],
+      ['8:orgid:alice'],
+      'the admitted participant is recorded, the one still in the lobby is not',
+    );
+    assert.deepEqual(
+      await page.locator('[data-tid="chat-pane-message"] p').allTextContents(),
+      [config.text],
+      'the Teams chat shows the notice once',
+    );
+    assert.deepEqual(
+      callbacks.slice(1).map((callback) => [callback.connection_id, callback.status]),
+      [['connection-teams-dom', 'disclosure_verified']],
+      'the verified Teams notice is reported once',
+    );
+
+    await load(page, teamsMeeting({ enterSends: false, call: true }));
+    await assert.rejects(
+      discloseInMeeting(page, 'connection-teams-unsent', config, 'teams'),
+      /sent text could not be verified in Teams chat/,
+      'text left in the Teams composer is not a disclosure',
+    );
+
+    await load(page, teamsMeeting({ enterSends: true, call: false }));
+    const noCall = await discloseInMeeting(page, 'connection-teams-no-call', {
+      ...config,
+      participantDeadlineAt: new Date(Date.now() + 1_000).toISOString(),
+    }, 'teams');
+    assert.equal(noCall.status, 'no_participant', 'without Teams\' call object nobody is seen');
+    assert.equal(await page.locator('[data-tid="chat-pane-message"]').count(), 0, 'and nothing is posted');
+    assert.equal(callbacks.length, 2, 'only the posted Teams notice was reported');
+    console.log('Zoom and Teams disclosure DOM regressions passed: each notice is posted through the real composer and verified.');
   } finally {
     await context.close();
     await rm(dataDir, { recursive: true, force: true });
